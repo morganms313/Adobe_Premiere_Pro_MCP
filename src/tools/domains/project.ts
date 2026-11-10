@@ -442,7 +442,10 @@ async function createSubclip(ctx: ToolContext, projectItemId: string, name: stri
         if (!item) return JSON.stringify({ success: false, error: "Project item not found" });
         var startTicks = __secondsToTicks(${startTime});
         var endTicks = __secondsToTicks(${endTime});
-        item.createSubClip(${JSON.stringify(name)}, startTicks, endTicks, ${hardBounds}, ${audio}, ${video});
+        // createSubClip(name, start, end, hasHardBoundaries, takeVideo, takeAudio): video
+        // comes first. Passing audio first made takeAudio:false return an AUDIO-only
+        // subclip, which then landed on A1 and overwrote the audio already there.
+        item.createSubClip(${JSON.stringify(name)}, startTicks, endTicks, ${hardBounds}, ${video}, ${audio});
         return JSON.stringify({
           success: true,
           message: "Subclip created",
