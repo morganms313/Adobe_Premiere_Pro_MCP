@@ -1022,6 +1022,68 @@ describe('PremiereProTools', () => {
       expect(result.success).toBe(false);
       expect(result.error).toBe('Track not found');
     });
+
+    it('reports where the clip went and how that was decided', async () => {
+      // A wrong routing guess is what cost a live session, so the decision and its
+      // basis are part of the result rather than something the caller has to infer.
+      mockBridge.addToTimeline = jest.fn().mockResolvedValue({
+        success: true,
+        id: 'clip-123',
+        name: 'DBS_E2_esLA_DUB.mov',
+        trackKind: 'audio',
+        trackKindSource: 'metadata',
+        inferredTrackKind: 'audio',
+        retriedOnAudioTrack: false,
+      } as any);
+
+      const result = await tools.executeTool('add_to_timeline', {
+        sequenceId: 'seq-123',
+        projectItemId: 'item-456',
+        trackIndex: 0,
+        time: 0,
+      });
+
+      expect(result.trackKind).toBe('audio');
+      expect(result.trackKindSource).toBe('metadata');
+      expect(result.requestedTrackKind).toBeUndefined();
+    });
+
+    it('forwards an explicit trackKind and does not pass it off as the result', async () => {
+      // requestedTrackKind is the ask; trackKind is where the clip actually landed.
+      // Conflating them is how an unhonored override would go unnoticed.
+      mockBridge.addToTimeline = jest.fn().mockResolvedValue({
+        success: true,
+        id: 'clip-123',
+        trackKind: 'audio',
+        trackKindSource: 'explicit',
+      } as any);
+
+      const result = await tools.executeTool('add_to_timeline', {
+        sequenceId: 'seq-123',
+        projectItemId: 'item-456',
+        trackIndex: 0,
+        time: 0,
+        trackKind: 'audio',
+      });
+
+      expect(mockBridge.addToTimeline).toHaveBeenCalledWith(
+        'seq-123', 'item-456', 0, 0, true, undefined, undefined, 'overwrite', 'audio',
+      );
+      expect(result.requestedTrackKind).toBe('audio');
+      expect(result.trackKind).toBe('audio');
+    });
+
+    it('rejects a trackKind that is neither video nor audio', async () => {
+      const result = await tools.executeTool('add_to_timeline', {
+        sequenceId: 'seq-123',
+        projectItemId: 'item-456',
+        trackIndex: 0,
+        time: 0,
+        trackKind: 'subtitle',
+      });
+
+      expect(result.success).toBe(false);
+    });
   });
 
   describe('detect_silence', () => {
@@ -2215,8 +2277,8 @@ describe('PremiereProTools', () => {
       expect(result.message).toContain('directed clip plan');
       expect(result.transitions).toHaveLength(0);
       expect(result.animations).toHaveLength(0);
-      expect(mockBridge.addToTimeline).toHaveBeenNthCalledWith(1, 'seq-2b', 'item-a', 1, 1.5, true, undefined, undefined, 'overwrite');
-      expect(mockBridge.addToTimeline).toHaveBeenNthCalledWith(2, 'seq-2b', 'item-b', 2, 3.6, true, undefined, undefined, 'overwrite');
+      expect(mockBridge.addToTimeline).toHaveBeenNthCalledWith(1, 'seq-2b', 'item-a', 1, 1.5, true, undefined, undefined, 'overwrite', undefined);
+      expect(mockBridge.addToTimeline).toHaveBeenNthCalledWith(2, 'seq-2b', 'item-b', 2, 3.6, true, undefined, undefined, 'overwrite', undefined);
     });
 
     it('builds a brand spot from assets without requiring a mogrt', async () => {

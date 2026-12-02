@@ -32,6 +32,43 @@ jest.mock('fs', () => ({
 }));
 jest.mock('node:crypto', () => ({ randomUUID: jest.fn(() => 'test-uuid-1234') }));
 
+/**
+ * The whole script a bridge.addToTimeline call emits, prelude included, read back
+ * out of the command file it would have written.
+ *
+ * Self-contained on purpose — it configures the fs mock itself rather than leaning
+ * on a describe's beforeEach, so a beforeAll in any block can call it. (Jest runs
+ * every beforeAll before any beforeEach, so leaning on one would read an
+ * unconfigured mock.)
+ */
+const emitAddToTimeline = async (
+  ...args: Parameters<PremiereProBridge['addToTimeline']>
+): Promise<string> => {
+  const m = fs as jest.Mocked<typeof fs>;
+  m.mkdir.mockResolvedValue(undefined as never);
+  m.access.mockRejectedValue(new Error('Not found'));
+  m.writeFile.mockResolvedValue(undefined as never);
+  m.unlink.mockResolvedValue(undefined as never);
+  m.rename.mockResolvedValue(undefined as never);
+  m.readFile.mockResolvedValue(JSON.stringify({ result: { ok: true } }) as never);
+  m.writeFile.mockClear();
+  const previousTempDir = process.env.PREMIERE_TEMP_DIR;
+  process.env.PREMIERE_TEMP_DIR = '/tmp/premiere-mcp-bridge-test';
+  try {
+    const bridge = new PremiereProBridge();
+    await bridge.initialize();
+    await bridge.addToTimeline(...args);
+    const call = m.writeFile.mock.calls
+      .filter(([, payload]) => typeof payload === 'string' && payload.includes('"script"'))
+      .pop();
+    expect(call).toBeDefined();
+    return JSON.parse(call![1] as string).script as string;
+  } finally {
+    if (previousTempDir === undefined) delete process.env.PREMIERE_TEMP_DIR;
+    else process.env.PREMIERE_TEMP_DIR = previousTempDir;
+  }
+};
+
 describe('placement that cannot be confirmed', () => {
   const mockFs = fs as jest.Mocked<typeof fs>;
   // Written straight to the polled name here. Publishing via a scratch file and
@@ -82,7 +119,10 @@ describe('placement that cannot be confirmed', () => {
     // whenever placedClip could not be identified.
     const script = await emitted();
     const guard = script.indexOf('Placement could not be confirmed');
-    const sweep = script.indexOf('unlinkedAudioRemoved');
+    // The sweep itself, not `var unlinkedAudioRemoved = 0`. That declaration sits
+    // ABOVE the guard on purpose, because the audio-retry condition reads it to
+    // refuse a retry once any removal has happened.
+    const sweep = script.indexOf('unlinkedAudioRemoved++');
 
     expect(guard).toBeGreaterThan(-1);
     expect(sweep).toBeGreaterThan(guard);
@@ -113,14 +153,14 @@ describe('placement that cannot be confirmed', () => {
     it('inserts when asked to insert', async () => {
       const script = await scriptFor('insert');
 
-      expect(script).toContain('track.insertClip(projectItem,');
+      expect(script).toContain('targetTrack.insertClip(projectItem,');
       expect(script).toContain('var requestedInsert = true;');
     });
 
     it('overwrites by default', async () => {
       const script = await scriptFor();
 
-      expect(script).toContain('track.overwriteClip(projectItem,');
+      expect(script).toContain('targetTrack.overwriteClip(projectItem,');
       expect(script).toContain('var requestedInsert = false;');
     });
 
@@ -288,5 +328,417 @@ describe('duplicate_sequence', () => {
 
     expect(captured).toBeGreaterThan(-1);
     expect(cloned).toBeGreaterThan(captured);
+  });
+});
+
+/**
+ * Track routing for audio-only media.
+ *
+ * add_to_timeline decided video-vs-audio track by matching the media path against
+ * a list of audio file extensions. Crunchyroll dub stems ship as audio-only
+ * QuickTime .mov (PCM 24-bit 48k, one per language), which does not match, so the
+ * item was placed on sequence.videoTracks: overwriteClip quietly did nothing,
+ * nothing could be confirmed, and the tool returned "Placement could not be
+ * confirmed" with trackKind "video". Hit live on a real job, 2026-12-02.
+ *
+ * The metadata strings below are the ones measured on a live Premiere 26.0.0 for
+ * three real project items. ProjectItem.hasVideo / hasAudio do not exist on that
+ * build (both typeof "undefined"), which is why the decision is made from
+ * getProjectMetadata() instead.
+ */
+describe('audio-only media reaches an audio track', () => {
+  const XMP_HEAD =
+    '<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>' +
+    '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">' +
+    '<rdf:Description xmlns:premierePrivateProjectMetaData="http://ns.adobe.com/premierePrivateProjectMetaData/1.0/">';
+  const XMP_TAIL = '</rdf:Description></rdf:RDF></x:xmpmeta><?xpacket end="w"?>';
+  const field = (name: string, value: string): string =>
+    `<premierePrivateProjectMetaData:Column.Intrinsic.${name}>${value}</premierePrivateProjectMetaData:Column.Intrinsic.${name}>`;
+  const xmp = (...fields: string[]): string => XMP_HEAD + fields.join('') + XMP_TAIL;
+
+  // Exactly as read off three real project items on 26.0.0.
+  const AUDIO_ONLY_MOV_XMP = xmp(
+    field('MediaType', 'Audio'),
+    field('AudioInfo', '48000 Hz - 24-bit - Stereo'),
+  );
+  const VIDEO_MP4_XMP = xmp(
+    field('MediaType', 'Movie'),
+    field('VideoInfo', '1920 x 1080 (1.0)'),
+    field('AudioInfo', '48000 Hz - 32-bit floating point - Stereo'),
+  );
+  const STILL_PNG_XMP = xmp(
+    field('MediaType', 'Still Image'),
+    field('VideoInfo', '1920 x 1080 (1.0), Straight Alpha'),
+  );
+
+  /**
+   * The prelude's own routing helpers, lifted out of the emitted script and
+   * compiled on their own.
+   *
+   * Deliberately NOT by running the whole prelude: it reassigns JSON.stringify and
+   * JSON.parse, which in a Node sandbox are the process-wide globals every other
+   * test depends on. The slice below is pure function declarations with no host
+   * dependencies, so compiling it in isolation is safe and still tests the real
+   * code rather than a restatement of it.
+   */
+  interface Routing { audioOnly: boolean; source: string }
+  const preludeRouting = (fullScript: string) => {
+    const start = fullScript.indexOf('function __intrinsicMetaField(');
+    const end = fullScript.indexOf('function __foldName(');
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    return new Function(
+      `${fullScript.slice(start, end)}
+       return { metaField: __intrinsicMetaField, routing: __audioOnlyRouting };`,
+    )() as {
+      metaField: (item: unknown, field: string) => string;
+      routing: (item: unknown) => Routing;
+    };
+  };
+
+  const itemWith = (metadata: string | (() => never), mediaPath: string) => ({
+    nodeId: 'item-1',
+    name: 'DBS_E2_esLA_DUB.mov',
+    getMediaPath: () => mediaPath,
+    getProjectMetadata: typeof metadata === 'function' ? metadata : () => metadata,
+  });
+
+  // --- the real prelude helpers, on their own -----------------------------
+
+  describe('__intrinsicMetaField', () => {
+    let helpers: ReturnType<typeof preludeRouting>;
+
+    beforeAll(async () => {
+      helpers = preludeRouting(await emitAddToTimeline('seq', 'item', 0, 30, false));
+    });
+
+    it('reads an element-form field', () => {
+      expect(helpers.metaField(itemWith(VIDEO_MP4_XMP, '/x/a.mp4'), 'VideoInfo')).toBe('1920 x 1080 (1.0)');
+      expect(helpers.metaField(itemWith(AUDIO_ONLY_MOV_XMP, '/x/a.mov'), 'AudioInfo')).toBe('48000 Hz - 24-bit - Stereo');
+    });
+
+    it('returns empty for a field the item does not carry', () => {
+      expect(helpers.metaField(itemWith(AUDIO_ONLY_MOV_XMP, '/x/a.mov'), 'VideoInfo')).toBe('');
+      expect(helpers.metaField(itemWith(STILL_PNG_XMP, '/x/a.png'), 'AudioInfo')).toBe('');
+    });
+
+    it('reads the attribute and self-closing spellings too', () => {
+      const attr = `${XMP_HEAD.slice(0, -1)} premierePrivateProjectMetaData:Column.Intrinsic.VideoInfo="1920 x 1080 (1.0)">${XMP_TAIL}`;
+      expect(helpers.metaField(itemWith(attr, '/x/a.mp4'), 'VideoInfo')).toBe('1920 x 1080 (1.0)');
+
+      const empty = xmp('<premierePrivateProjectMetaData:Column.Intrinsic.VideoInfo/>');
+      expect(helpers.metaField(itemWith(empty, '/x/a.mov'), 'VideoInfo')).toBe('');
+    });
+
+    it('does not read a longer field name as the shorter one', () => {
+      // A hit that is only a prefix must keep searching rather than returning the
+      // neighbour's value, or routing would flip on an unrelated field.
+      const blob = xmp(field('VideoInfoExtra', 'not this'), field('VideoInfo', '1920 x 1080 (1.0)'));
+      expect(helpers.metaField(itemWith(blob, '/x/a.mp4'), 'VideoInfo')).toBe('1920 x 1080 (1.0)');
+    });
+
+    it('survives a metadata read that throws', () => {
+      const thrower = () => { throw new Error('getProjectMetadata is not available'); };
+      expect(helpers.metaField(itemWith(thrower, '/x/a.mov'), 'VideoInfo')).toBe('');
+    });
+  });
+
+  describe('__audioOnlyRouting', () => {
+    let helpers: ReturnType<typeof preludeRouting>;
+
+    beforeAll(async () => {
+      helpers = preludeRouting(await emitAddToTimeline('seq', 'item', 0, 30, false));
+    });
+
+    it('routes an audio-only .mov to audio off its metadata, not its extension', () => {
+      // The whole defect in one assertion: the extension says video, Premiere says audio.
+      expect(helpers.routing(itemWith(AUDIO_ONLY_MOV_XMP, '/Lucid/DBS_E2_esLA_DUB.mov'))).toEqual({
+        audioOnly: true, source: 'metadata',
+      });
+    });
+
+    it('routes an audio-only .mp4 to audio as well', () => {
+      const blob = xmp(field('MediaType', 'Audio'), field('AudioInfo', '48000 Hz - 24-bit - Stereo'));
+      expect(helpers.routing(itemWith(blob, '/Lucid/stem.mp4'))).toEqual({ audioOnly: true, source: 'metadata' });
+    });
+
+    it('keeps a still on video even though it has no audio info', () => {
+      expect(helpers.routing(itemWith(STILL_PNG_XMP, '/GFX/card.png'))).toEqual({
+        audioOnly: false, source: 'metadata',
+      });
+    });
+
+    it('keeps normal video on video', () => {
+      expect(helpers.routing(itemWith(VIDEO_MP4_XMP, '/Masters/OV.mp4'))).toEqual({
+        audioOnly: false, source: 'metadata',
+      });
+    });
+
+    it('falls back to the extension when the metadata read throws', () => {
+      const thrower = () => { throw new Error('no metadata'); };
+      expect(helpers.routing(itemWith(thrower, '/stems/mix.wav'))).toEqual({ audioOnly: true, source: 'extension' });
+      expect(helpers.routing(itemWith(thrower, '/Masters/OV.mp4'))).toEqual({ audioOnly: false, source: 'extension' });
+    });
+
+    it('falls back to the extension when the metadata is silent on both fields', () => {
+      const blob = xmp(field('MediaType', 'Audio'));
+      expect(helpers.routing(itemWith(blob, '/stems/mix.aiff'))).toEqual({ audioOnly: true, source: 'extension' });
+    });
+
+    it.each(['mka', 'opus', 'caf', 'w64', 'aifc', 'oga'])('knows .%s on the fallback path', (ext) => {
+      const thrower = () => { throw new Error('no metadata'); };
+      expect(helpers.routing(itemWith(thrower, `/stems/mix.${ext}`)).audioOnly).toBe(true);
+    });
+  });
+
+  // --- the generated script, executed against a mock host ----------------
+
+  interface FakeClip { nodeId: string; name: string; projectItem: unknown; start: { seconds: number }; end: { seconds: number }; duration: { seconds: number } }
+
+  /**
+   * A track whose overwriteClip only lands a clip when `accepts` says so. That is
+   * the behavior being modelled: Premiere's videoTracks[n].overwriteClip with an
+   * audio-only project item returns without placing anything and without raising.
+   */
+  const fakeTrack = (accepts: boolean, placements: string[], label: string) => {
+    const clips: Record<string | number, unknown> = { numItems: 0 };
+    const land = (projectItem: { nodeId: string }, time: number) => {
+      const clip: FakeClip = {
+        nodeId: `placed-${label}`,
+        name: 'placed',
+        projectItem,
+        start: { seconds: time },
+        end: { seconds: time + 5 },
+        duration: { seconds: 5 },
+      };
+      clips[clips.numItems as number] = clip;
+      clips.numItems = (clips.numItems as number) + 1;
+    };
+    return {
+      clips,
+      overwriteClip: (projectItem: { nodeId: string }, time: number) => {
+        placements.push(`${label}:overwrite`);
+        if (accepts) land(projectItem, time);
+      },
+      insertClip: (projectItem: { nodeId: string }, time: number) => {
+        placements.push(`${label}:insert`);
+        if (accepts) land(projectItem, time);
+      },
+    };
+  };
+
+  /** Runs the emitted add_to_timeline body against the mock host and returns its JSON. */
+  const place = async (
+    opts: {
+      metadata: string | (() => never);
+      mediaPath: string;
+      trackKind?: 'video' | 'audio';
+      videoAccepts?: boolean;
+      audioAccepts?: boolean;
+      linkAudio?: boolean;
+      insertMode?: string;
+      audioTrackCount?: number;
+    },
+  ): Promise<{ parsed: any; placements: string[] }> => {
+    const placements: string[] = [];
+    const item = itemWith(opts.metadata, opts.mediaPath);
+    const videoTrack = fakeTrack(opts.videoAccepts ?? false, placements, 'V1');
+    const audioTrack = fakeTrack(opts.audioAccepts ?? true, placements, 'A1');
+    const audioTrackCount = opts.audioTrackCount ?? 1;
+    const sequence = {
+      videoTracks: { numTracks: 1, 0: videoTrack },
+      audioTracks: audioTrackCount > 0 ? { numTracks: audioTrackCount, 0: audioTrack } : { numTracks: 0 },
+    };
+
+    const emittedScript = await emitAddToTimeline(
+      'seq', 'item-1', 0, 30,
+      opts.linkAudio ?? true, undefined, undefined, opts.insertMode ?? 'overwrite', opts.trackKind,
+    );
+
+    // The body only — never the prelude, which reassigns JSON.* (see preludeRouting).
+    const marker = '(function(){\n';
+    const cut = emittedScript.lastIndexOf(marker);
+    expect(cut).toBeGreaterThan(-1);
+    const body = emittedScript.slice(cut + marker.length, emittedScript.lastIndexOf('\n})();'));
+
+    const helpers = preludeRouting(emittedScript);
+    const run = new Function('__findSequence', '__findProjectItem', '__audioOnlyRouting', body);
+    const parsed = JSON.parse(run(() => sequence, () => item, helpers.routing) as string);
+    return { parsed, placements };
+  };
+
+  it('places an audio-only .mov on the audio track at the same index', async () => {
+    const { parsed, placements } = await place({ metadata: AUDIO_ONLY_MOV_XMP, mediaPath: '/Lucid/DBS_E2_esLA_DUB.mov' });
+
+    expect(parsed.success).toBe(true);
+    expect(parsed.trackKind).toBe('audio');
+    expect(parsed.trackKindSource).toBe('metadata');
+    expect(parsed.retriedOnAudioTrack).toBe(false);
+    // One attempt, on A1. The video track is never touched.
+    expect(placements).toEqual(['A1:overwrite']);
+  });
+
+  it('places an audio-only .mp4 on the audio track', async () => {
+    const blob = xmp(field('MediaType', 'Audio'), field('AudioInfo', '48000 Hz - 24-bit - Stereo'));
+    const { parsed, placements } = await place({ metadata: blob, mediaPath: '/Lucid/stem.mp4' });
+
+    expect(parsed.success).toBe(true);
+    expect(parsed.trackKind).toBe('audio');
+    expect(placements).toEqual(['A1:overwrite']);
+  });
+
+  it('keeps a still on the video track', async () => {
+    const { parsed, placements } = await place({ metadata: STILL_PNG_XMP, mediaPath: '/GFX/card.png', videoAccepts: true });
+
+    expect(parsed.success).toBe(true);
+    expect(parsed.trackKind).toBe('video');
+    expect(parsed.trackKindSource).toBe('metadata');
+    expect(placements).toEqual(['V1:overwrite']);
+  });
+
+  it('keeps normal video on the video track', async () => {
+    const { parsed, placements } = await place({ metadata: VIDEO_MP4_XMP, mediaPath: '/Masters/OV.mp4', videoAccepts: true });
+
+    expect(parsed.success).toBe(true);
+    expect(parsed.trackKind).toBe('video');
+    expect(parsed.trackKindSource).toBe('metadata');
+    // A confirmed placement must never be retried anywhere: that is what keeps
+    // existing video safe from a second overwrite.
+    expect(placements).toEqual(['V1:overwrite']);
+    expect(parsed.retriedOnAudioTrack).toBe(false);
+  });
+
+  describe('an explicit trackKind', () => {
+    it('is obeyed against the metadata', async () => {
+      const { parsed, placements } = await place({
+        metadata: VIDEO_MP4_XMP, mediaPath: '/Masters/OV.mp4', trackKind: 'audio',
+      });
+
+      expect(parsed.success).toBe(true);
+      expect(parsed.trackKind).toBe('audio');
+      expect(parsed.trackKindSource).toBe('explicit');
+      expect(placements).toEqual(['A1:overwrite']);
+    });
+
+    it('is never second-guessed by the audio retry', async () => {
+      // trackKind "video" on audio-only media places nothing. That is the caller's
+      // instruction, so it fails rather than being quietly rerouted.
+      const { parsed, placements } = await place({
+        metadata: AUDIO_ONLY_MOV_XMP, mediaPath: '/Lucid/DBS_E2_esLA_DUB.mov', trackKind: 'video',
+      });
+
+      expect(parsed.success).toBe(false);
+      expect(parsed.error).toContain('Placement could not be confirmed');
+      expect(parsed.error).not.toContain('retry');
+      expect(parsed.trackKindSource).toBe('explicit');
+      expect(parsed.audioRetryAttempted).toBe(false);
+      expect(placements).toEqual(['V1:overwrite']);
+    });
+
+    it('reaches the bridge from the tool layer', async () => {
+      let received: unknown = 'NOT PASSED';
+      const fake = {
+        addToTimeline: async (...args: unknown[]) => { received = args[8]; return { success: true }; },
+        executeScript: async () => ({ success: true }),
+      };
+      const tools = new PremiereProTools(fake as never);
+
+      const result = await tools.executeTool('add_to_timeline', {
+        sequenceId: 'S', projectItemId: 'P', trackIndex: 0, time: 1, trackKind: 'audio',
+      });
+
+      expect(received).toBe('audio');
+      expect(result.requestedTrackKind).toBe('audio');
+    });
+
+    it('is absent, not invented, when the caller leaves it off', async () => {
+      let received: unknown = 'NOT PASSED';
+      const fake = {
+        addToTimeline: async (...args: unknown[]) => { received = args[8]; return { success: true }; },
+        executeScript: async () => ({ success: true }),
+      };
+      const tools = new PremiereProTools(fake as never);
+
+      await tools.executeTool('add_to_timeline', {
+        sequenceId: 'S', projectItemId: 'P', trackIndex: 0, time: 1,
+      });
+
+      expect(received).toBeUndefined();
+    });
+  });
+
+  describe('the audio retry', () => {
+    const noMetadata = () => { throw new Error('getProjectMetadata unavailable'); };
+
+    it('recovers an audio-only .mov the extension fallback got wrong', async () => {
+      // Metadata unreadable, extension says .mov, so the inference says video and
+      // the placement lands nothing. This is the exact live signature.
+      const { parsed, placements } = await place({ metadata: noMetadata, mediaPath: '/Lucid/DBS_E2_esLA_DUB.mov' });
+
+      expect(parsed.success).toBe(true);
+      expect(parsed.trackKind).toBe('audio');
+      expect(parsed.inferredTrackKind).toBe('video');
+      expect(parsed.trackKindSource).toBe('audio-retry');
+      expect(parsed.retriedOnAudioTrack).toBe(true);
+      expect(placements).toEqual(['V1:overwrite', 'A1:overwrite']);
+    });
+
+    it('retries once, not repeatedly, and reports the failure when audio places nothing either', async () => {
+      const { parsed, placements } = await place({
+        metadata: noMetadata, mediaPath: '/Lucid/DBS_E2_esLA_DUB.mov', audioAccepts: false,
+      });
+
+      expect(parsed.success).toBe(false);
+      expect(parsed.error).toContain('A retry on audioTracks[0] placed nothing either.');
+      expect(parsed.audioRetryAttempted).toBe(true);
+      expect(placements).toEqual(['V1:overwrite', 'A1:overwrite']);
+    });
+
+    it('does not override a positive metadata read', async () => {
+      // Premiere reported VideoInfo for this item, so it genuinely has video and the
+      // video track simply refused it. Rerouting to audio would second-guess a
+      // measurement — and an AV item placed on an audio track also lays its video on
+      // V1, which is the destructive direction.
+      const { parsed, placements } = await place({ metadata: VIDEO_MP4_XMP, mediaPath: '/Masters/OV.mp4' });
+
+      expect(parsed.success).toBe(false);
+      expect(parsed.trackKindSource).toBe('metadata');
+      expect(parsed.audioRetryAttempted).toBe(false);
+      expect(placements).toEqual(['V1:overwrite']);
+    });
+
+    it('says so rather than retrying when there is no audio track at that index', async () => {
+      const { parsed, placements } = await place({
+        metadata: noMetadata, mediaPath: '/Lucid/DBS_E2_esLA_DUB.mov', audioTrackCount: 0,
+      });
+
+      expect(parsed.success).toBe(false);
+      expect(parsed.error).toContain('A retry on audioTracks[0] was not possible.');
+      expect(parsed.audioRetryAttempted).toBe(false);
+      expect(placements).toEqual(['V1:overwrite']);
+    });
+
+    it('uses insert, not overwrite, when insert was asked for', async () => {
+      // Falling back to overwrite on the retry would delete the audio the caller
+      // was trying to shift — the destructive direction, same as the primary path.
+      const { parsed, placements } = await place({
+        metadata: noMetadata, mediaPath: '/Lucid/DBS_E2_esLA_DUB.mov', insertMode: 'insert',
+      });
+
+      expect(parsed.success).toBe(true);
+      expect(placements).toEqual(['V1:insert', 'A1:insert']);
+    });
+
+    it('is gated on nothing having been unlinked', async () => {
+      // The guard is in the emitted script, not just in this harness: an audio
+      // removal that has already happened must block the retry, so moving the
+      // linkAudio sweep above the retry can never make it compound a removal.
+      const script = await emitAddToTimeline('seq', 'item', 0, 30, false);
+      const retry = script.indexOf('audioRetryEligible && unlinkedAudioRemoved === 0');
+
+      expect(retry).toBeGreaterThan(-1);
+      expect(script).toContain('var unlinkedAudioRemoved = 0;');
+      expect(script.indexOf('var unlinkedAudioRemoved = 0;')).toBeLessThan(retry);
+    });
   });
 });

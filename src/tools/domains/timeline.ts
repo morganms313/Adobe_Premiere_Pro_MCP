@@ -10,7 +10,7 @@ import type { ToolContext, ToolModule } from '../context.js';
 export const timelineTools: ToolModule[] = [
   {
     name: 'add_to_timeline',
-    description: 'Adds a media clip from the project panel to a sequence timeline at a specific track and time.',
+    description: 'Adds a media clip from the project panel to a sequence timeline at a specific track and time. trackIndex is read against video OR audio tracks depending on the clip: pass trackKind to say which outright, or leave it off and the clip is routed by Premiere\'s own metadata for it. Every response reports the trackKind used and a trackKindSource of "explicit" (you said so), "metadata" (the item has audio info and no video info, or vice versa), "extension" (the metadata read came back empty, so the file extension decided) or "audio-retry" (an inferred video placement landed nothing, so it was retried once on the audio track at the same index).',
     inputSchema: z.object({
       sequenceId: z.string().describe('The ID of the sequence (timeline) to add the clip to'),
       projectItemId: z.string().describe('The ID of the project item (clip) to add'),
@@ -19,9 +19,10 @@ export const timelineTools: ToolModule[] = [
       insertMode: z.enum(['overwrite', 'insert']).optional().describe('Whether to overwrite existing content or insert and shift'),
       linkAudio: z.boolean().optional().describe('When false, removes the auto-linked audio counterpart that Premiere places on audio tracks for video-track clips. Useful for video overlays whose source media (e.g. Remotion .mov outputs) carry silent PCM that would overwrite existing audio. Default true (preserves Premiere\'s native linking behavior).'),
       sourceInPoint: z.number().optional().describe('Source IN point in seconds — the start of the sub-range to pull from the source (footage or sequence). Replicates marking an in point in the Source monitor. Requires sourceOutPoint. When omitted, the whole source (or its current marks) is placed.'),
-      sourceOutPoint: z.number().optional().describe('Source OUT point in seconds — the end of the sub-range to pull from the source. Replicates marking an out point in the Source monitor. Requires sourceInPoint.')
+      sourceOutPoint: z.number().optional().describe('Source OUT point in seconds — the end of the sub-range to pull from the source. Replicates marking an out point in the Source monitor. Requires sourceInPoint.'),
+      trackKind: z.enum(['video', 'audio']).optional().describe('Which track collection trackIndex refers to. Set it and it is obeyed with no inference — the deterministic choice for scripted workflows, and the way to place audio-only media whose container looks like video (e.g. an audio-only QuickTime .mov dub stem). When omitted, the kind is inferred from the project item\'s own Premiere metadata, falling back to the file extension only if that read comes back empty.')
     }),
-    run: (ctx, args) => addToTimeline(ctx, args.sequenceId, args.projectItemId, args.trackIndex, args.time, args.insertMode, args.linkAudio, args.sourceInPoint, args.sourceOutPoint),
+    run: (ctx, args) => addToTimeline(ctx, args.sequenceId, args.projectItemId, args.trackIndex, args.time, args.insertMode, args.linkAudio, args.sourceInPoint, args.sourceOutPoint, args.trackKind),
   },
   {
     name: 'add_to_timeline_batch',
@@ -254,12 +255,12 @@ async function addToTimelineBatch(ctx: ToolContext, sequenceId: string, clips: A
   }
 }
 
-export async function addToTimeline(ctx: ToolContext, sequenceId: string, projectItemId: string, trackIndex: number, time: number, insertMode = 'overwrite', linkAudio: boolean = true, sourceInPoint?: number, sourceOutPoint?: number): Promise<any> {
+export async function addToTimeline(ctx: ToolContext, sequenceId: string, projectItemId: string, trackIndex: number, time: number, insertMode = 'overwrite', linkAudio: boolean = true, sourceInPoint?: number, sourceOutPoint?: number, trackKind?: 'video' | 'audio'): Promise<any> {
   try {
     // insertMode used to stop here: it was echoed in every response below while
     // the bridge unconditionally overwrote, so a caller asking to insert-and-shift
     // had the footage it was moving destroyed and was told the opposite.
-    const result: any = await ctx.bridge.addToTimeline(sequenceId, projectItemId, trackIndex, time, linkAudio, sourceInPoint, sourceOutPoint, insertMode);
+    const result: any = await ctx.bridge.addToTimeline(sequenceId, projectItemId, trackIndex, time, linkAudio, sourceInPoint, sourceOutPoint, insertMode, trackKind);
     if (!result.success) {
       return {
         ...result,
@@ -270,7 +271,8 @@ export async function addToTimeline(ctx: ToolContext, sequenceId: string, projec
         insertMode: insertMode,
         linkAudio: linkAudio,
         sourceInPoint: sourceInPoint,
-        sourceOutPoint: sourceOutPoint
+        sourceOutPoint: sourceOutPoint,
+        requestedTrackKind: trackKind
       };
     }
     return {
@@ -284,6 +286,9 @@ export async function addToTimeline(ctx: ToolContext, sequenceId: string, projec
       linkAudio: linkAudio,
       sourceInPoint: sourceInPoint,
       sourceOutPoint: sourceOutPoint,
+      // requestedTrackKind is what the caller asked for; trackKind in ...result is
+      // where the clip actually went, which differs whenever this was left to inference.
+      requestedTrackKind: trackKind,
       ...result
     };
   } catch (error) {
