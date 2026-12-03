@@ -26,7 +26,7 @@ export const timelineTools: ToolModule[] = [
   },
   {
     name: 'add_to_timeline_batch',
-    description: 'Places MANY clips onto one sequence in a single round-trip — the fast path for rebuilding a whole edit (e.g. a Descript/EDL stringout). Equivalent to calling add_to_timeline (overwrite) once per clip, but ~50x faster because it loops inside one ExtendScript pass instead of one file round-trip per clip. Each clip supports per-clip linkAudio and sourceInPoint/sourceOutPoint (Source-monitor in/out). Returns a per-clip result array so one bad clip does not sink the batch, plus an aggregate status: top-level success is true ONLY when every clip placed; status is "success" | "partial" | "failure" with placed/failed/total counts.',
+    description: 'Places MANY clips onto one sequence in a single round-trip — the fast path for rebuilding a whole edit (e.g. a Descript/EDL stringout). Equivalent to calling add_to_timeline (overwrite) once per clip, but ~50x faster because it loops inside one ExtendScript pass instead of one file round-trip per clip. Each clip supports per-clip linkAudio, sourceInPoint/sourceOutPoint (Source-monitor in/out) and trackKind. As in add_to_timeline, each clip\'s trackIndex is read against video OR audio tracks: pass that clip\'s trackKind to say which outright, or leave it off and the clip is routed by Premiere\'s own metadata for it. Every result row reports the trackKind used and a trackKindSource of "explicit", "metadata", "extension" or "audio-retry". Returns a per-clip result array so one bad clip does not sink the batch, plus an aggregate status: top-level success is true ONLY when every clip placed; status is "success" | "partial" | "failure" with placed/failed/total counts.',
     inputSchema: z.object({
       sequenceId: z.string().describe('The ID of the sequence (timeline) to add clips to'),
       clips: z.array(z.object({
@@ -35,7 +35,8 @@ export const timelineTools: ToolModule[] = [
         time: z.number().describe('Timeline position in seconds where the clip is placed (overwrite)'),
         linkAudio: z.boolean().optional().describe('When false, removes the auto-linked audio counterpart Premiere places on audio tracks for a video-track clip whose source carries an embedded audio stream (prevents overwriting existing audio in overlay/rebuild workflows). Default true (preserves Premiere\'s native linking).'),
         sourceInPoint: z.number().optional().describe('Source IN point in seconds (requires sourceOutPoint)'),
-        sourceOutPoint: z.number().optional().describe('Source OUT point in seconds (requires sourceInPoint)')
+        sourceOutPoint: z.number().optional().describe('Source OUT point in seconds (requires sourceInPoint)'),
+        trackKind: z.enum(['video', 'audio']).optional().describe('Which track collection this clip\'s trackIndex refers to. Set it and it is obeyed with no inference — the deterministic choice for scripted workflows, and the way to place audio-only media whose container looks like video (e.g. an audio-only QuickTime .mov dub stem). When omitted, the kind is inferred from this project item\'s own Premiere metadata, falling back to the file extension only if that read comes back empty.')
       })).describe('Ordered list of clips to place. All use overwrite mode.')
     }),
     run: (ctx, args) => addToTimelineBatch(ctx, args.sequenceId, args.clips),
@@ -246,7 +247,7 @@ export const timelineTools: ToolModule[] = [
   },
 ];
 
-async function addToTimelineBatch(ctx: ToolContext, sequenceId: string, clips: Array<{ projectItemId: string; trackIndex: number; time: number; linkAudio?: boolean; sourceInPoint?: number; sourceOutPoint?: number }>): Promise<any> {
+async function addToTimelineBatch(ctx: ToolContext, sequenceId: string, clips: Array<{ projectItemId: string; trackIndex: number; time: number; linkAudio?: boolean; sourceInPoint?: number; sourceOutPoint?: number; trackKind?: 'video' | 'audio' }>): Promise<any> {
   try {
     const result: any = await ctx.bridge.addToTimelineBatch(sequenceId, clips);
     return { sequenceId, requested: clips.length, ...result };

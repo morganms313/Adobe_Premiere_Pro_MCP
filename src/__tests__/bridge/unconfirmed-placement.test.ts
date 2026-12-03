@@ -33,16 +33,16 @@ jest.mock('fs', () => ({
 jest.mock('node:crypto', () => ({ randomUUID: jest.fn(() => 'test-uuid-1234') }));
 
 /**
- * The whole script a bridge.addToTimeline call emits, prelude included, read back
- * out of the command file it would have written.
+ * The whole script a bridge call emits, prelude included, read back out of the
+ * command file it would have written.
  *
  * Self-contained on purpose — it configures the fs mock itself rather than leaning
  * on a describe's beforeEach, so a beforeAll in any block can call it. (Jest runs
  * every beforeAll before any beforeEach, so leaning on one would read an
  * unconfigured mock.)
  */
-const emitAddToTimeline = async (
-  ...args: Parameters<PremiereProBridge['addToTimeline']>
+const emitBridgeScript = async (
+  call: (bridge: PremiereProBridge) => Promise<unknown>,
 ): Promise<string> => {
   const m = fs as jest.Mocked<typeof fs>;
   m.mkdir.mockResolvedValue(undefined as never);
@@ -57,17 +57,25 @@ const emitAddToTimeline = async (
   try {
     const bridge = new PremiereProBridge();
     await bridge.initialize();
-    await bridge.addToTimeline(...args);
-    const call = m.writeFile.mock.calls
+    await call(bridge);
+    const written = m.writeFile.mock.calls
       .filter(([, payload]) => typeof payload === 'string' && payload.includes('"script"'))
       .pop();
-    expect(call).toBeDefined();
-    return JSON.parse(call![1] as string).script as string;
+    expect(written).toBeDefined();
+    return JSON.parse(written![1] as string).script as string;
   } finally {
     if (previousTempDir === undefined) delete process.env.PREMIERE_TEMP_DIR;
     else process.env.PREMIERE_TEMP_DIR = previousTempDir;
   }
 };
+
+const emitAddToTimeline = (
+  ...args: Parameters<PremiereProBridge['addToTimeline']>
+): Promise<string> => emitBridgeScript(bridge => bridge.addToTimeline(...args));
+
+const emitAddToTimelineBatch = (
+  ...args: Parameters<PremiereProBridge['addToTimelineBatch']>
+): Promise<string> => emitBridgeScript(bridge => bridge.addToTimelineBatch(...args));
 
 describe('placement that cannot be confirmed', () => {
   const mockFs = fs as jest.Mocked<typeof fs>;
@@ -739,6 +747,201 @@ describe('audio-only media reaches an audio track', () => {
       expect(retry).toBeGreaterThan(-1);
       expect(script).toContain('var unlinkedAudioRemoved = 0;');
       expect(script.indexOf('var unlinkedAudioRemoved = 0;')).toBeLessThan(retry);
+    });
+  });
+
+  describe('the batch path routes each clip the same way', () => {
+    /**
+     * add_to_timeline_batch carried the identical defect, once per clip: it tested
+     * the file extension and so sent an audio-only .mov to a video track, where
+     * overwriteClip places nothing. Same fix, applied inside the loop — including
+     * the per-clip override and the one-shot audio retry.
+     */
+    type BatchClip = {
+      id: string;
+      metadata: string | (() => never);
+      mediaPath: string;
+      trackIndex?: number;
+      time?: number;
+      trackKind?: 'video' | 'audio';
+      linkAudio?: boolean;
+    };
+
+    /** Runs the emitted add_to_timeline_batch body against the mock host. */
+    const placeBatch = async (
+      clips: BatchClip[],
+      opts: { videoAccepts?: boolean; audioAccepts?: boolean; audioTrackCount?: number } = {},
+    ): Promise<{ parsed: any; placements: string[] }> => {
+      const placements: string[] = [];
+      // Distinct nodeIds: the identity check matches on nodeId AND time, so sharing
+      // one id across clips could let a row confirm itself against another's clip.
+      const items = new Map(
+        clips.map(c => [c.id, { ...itemWith(c.metadata, c.mediaPath), nodeId: c.id }]),
+      );
+      const videoTrack = fakeTrack(opts.videoAccepts ?? false, placements, 'V1');
+      const audioTrack = fakeTrack(opts.audioAccepts ?? true, placements, 'A1');
+      const audioTrackCount = opts.audioTrackCount ?? 1;
+      const sequence = {
+        videoTracks: { numTracks: 1, 0: videoTrack },
+        audioTracks: audioTrackCount > 0 ? { numTracks: audioTrackCount, 0: audioTrack } : { numTracks: 0 },
+      };
+
+      const emittedScript = await emitAddToTimelineBatch('seq', clips.map((c, i) => ({
+        projectItemId: c.id,
+        trackIndex: c.trackIndex ?? 0,
+        time: c.time ?? i * 30,
+        linkAudio: c.linkAudio,
+        trackKind: c.trackKind,
+      })));
+
+      // The body only — never the prelude, which reassigns JSON.* (see preludeRouting).
+      const marker = '(function(){\n';
+      const cut = emittedScript.lastIndexOf(marker);
+      expect(cut).toBeGreaterThan(-1);
+      const body = emittedScript.slice(cut + marker.length, emittedScript.lastIndexOf('\n})();'));
+
+      const helpers = preludeRouting(emittedScript);
+      const run = new Function('__findSequence', '__findProjectItem', '__audioOnlyRouting', body);
+      const parsed = JSON.parse(
+        run(() => sequence, (id: string) => items.get(id) ?? null, helpers.routing) as string,
+      );
+      return { parsed, placements };
+    };
+
+    const stem: BatchClip = { id: 'stem', metadata: AUDIO_ONLY_MOV_XMP, mediaPath: '/Lucid/DBS_E2_esLA_DUB.mov' };
+
+    it('no longer decides by extension at all', async () => {
+      const script = await emitAddToTimelineBatch('seq', [{ projectItemId: 'pi-1', trackIndex: 0, time: 0 }]);
+
+      // The loop's own regex is gone; routing goes through the shared helper, so the
+      // batch and single paths cannot drift apart again. (The widened list still
+      // appears in the prelude, which is why the OLD narrow list is what is pinned.)
+      expect(script).not.toContain('(mp3|wav|aif|aiff|m4a|aac|flac|ogg|wma)');
+      expect(script).toContain('__audioOnlyRouting(projectItem)');
+    });
+
+    it('places an audio-only .mov on the audio track at the same index', async () => {
+      const { parsed, placements } = await placeBatch([stem]);
+
+      expect(parsed.success).toBe(true);
+      expect(parsed.status).toBe('success');
+      expect(parsed.results[0].trackKind).toBe('audio');
+      expect(parsed.results[0].trackKindSource).toBe('metadata');
+      expect(parsed.results[0].retriedOnAudioTrack).toBe(false);
+      // One attempt, on A1. The video track is never touched.
+      expect(placements).toEqual(['A1:overwrite']);
+    });
+
+    it('routes a mixed batch per clip, not per batch', async () => {
+      const { parsed, placements } = await placeBatch(
+        [
+          { id: 'ov', metadata: VIDEO_MP4_XMP, mediaPath: '/Masters/OV.mp4' },
+          stem,
+          { id: 'card', metadata: STILL_PNG_XMP, mediaPath: '/GFX/card.png' },
+        ],
+        { videoAccepts: true },
+      );
+
+      expect(parsed.success).toBe(true);
+      expect(parsed.placed).toBe(3);
+      expect(parsed.results.map((r: any) => r.trackKind)).toEqual(['video', 'audio', 'video']);
+      expect(placements).toEqual(['V1:overwrite', 'A1:overwrite', 'V1:overwrite']);
+    });
+
+    it('obeys a per-clip trackKind with no inference', async () => {
+      const { parsed, placements } = await placeBatch([
+        { id: 'ov', metadata: VIDEO_MP4_XMP, mediaPath: '/Masters/OV.mp4', trackKind: 'audio' },
+      ]);
+
+      expect(parsed.success).toBe(true);
+      expect(parsed.results[0].trackKind).toBe('audio');
+      expect(parsed.results[0].trackKindSource).toBe('explicit');
+      expect(placements).toEqual(['A1:overwrite']);
+    });
+
+    it('falls back to the extension only when the metadata read fails', async () => {
+      const noMetadata = () => { throw new Error('getProjectMetadata unavailable'); };
+      const { parsed, placements } = await placeBatch([
+        { id: 'wav', metadata: noMetadata, mediaPath: '/Lucid/stem.wav' },
+      ]);
+
+      expect(parsed.success).toBe(true);
+      expect(parsed.results[0].trackKind).toBe('audio');
+      expect(parsed.results[0].trackKindSource).toBe('extension');
+      expect(placements).toEqual(['A1:overwrite']);
+    });
+
+    it('retries an extension guess that landed nothing', async () => {
+      const noMetadata = () => { throw new Error('getProjectMetadata unavailable'); };
+      const { parsed, placements } = await placeBatch([
+        { id: 'stem', metadata: noMetadata, mediaPath: '/Lucid/DBS_E2_esLA_DUB.mov' },
+      ]);
+
+      expect(parsed.success).toBe(true);
+      expect(parsed.results[0].trackKind).toBe('audio');
+      expect(parsed.results[0].inferredTrackKind).toBe('video');
+      expect(parsed.results[0].trackKindSource).toBe('audio-retry');
+      expect(parsed.results[0].retriedOnAudioTrack).toBe(true);
+      expect(placements).toEqual(['V1:overwrite', 'A1:overwrite']);
+    });
+
+    it('does not override a positive metadata read', async () => {
+      // Premiere reported VideoInfo for this item, so the video track simply refused
+      // it. An AV item placed on an audio track also lays its video on V1, which is
+      // the destructive direction — so this row fails rather than being rerouted.
+      const { parsed, placements } = await placeBatch([
+        { id: 'ov', metadata: VIDEO_MP4_XMP, mediaPath: '/Masters/OV.mp4' },
+      ]);
+
+      expect(parsed.success).toBe(false);
+      expect(parsed.status).toBe('failure');
+      expect(parsed.results[0].trackKindSource).toBe('metadata');
+      expect(parsed.results[0].retriedOnAudioTrack).toBe(false);
+      expect(parsed.results[0].audioRetryAttempted).toBe(false);
+      expect(parsed.results[0].error).toContain('Placement could not be confirmed');
+      expect(placements).toEqual(['V1:overwrite']);
+    });
+
+    it('lets one unroutable clip fail without sinking the rest', async () => {
+      const { parsed } = await placeBatch([
+        stem,
+        { id: 'ov', metadata: VIDEO_MP4_XMP, mediaPath: '/Masters/OV.mp4' },
+      ]);
+
+      expect(parsed.status).toBe('partial');
+      expect(parsed.placed).toBe(1);
+      expect(parsed.failed).toBe(1);
+      expect(parsed.results[0].success).toBe(true);
+      expect(parsed.results[1].success).toBe(false);
+    });
+
+    it('reports no audio removed on a row that placed nothing', async () => {
+      // The failure message says so, and the row must carry the number that backs
+      // the claim — it is also what gates the retry.
+      const { parsed } = await placeBatch([
+        { id: 'ov', metadata: VIDEO_MP4_XMP, mediaPath: '/Masters/OV.mp4', linkAudio: false },
+      ]);
+
+      expect(parsed.results[0].unlinkedAudioRemoved).toBe(0);
+      expect(parsed.results[0].error).toContain('No linked audio was removed.');
+    });
+
+    it('never guesses at the last clip on the track', async () => {
+      const script = await emitAddToTimelineBatch('seq', [{ projectItemId: 'pi-1', trackIndex: 0, time: 0 }]);
+
+      expect(script).not.toMatch(/placedClip\s*=\s*track\.clips\[/);
+      expect(script).not.toContain('track.clips[track.clips.numItems - 1]');
+    });
+
+    it('gates the retry on nothing having been unlinked', async () => {
+      // The guard is in the emitted script, not just in this harness: an audio
+      // removal that has already happened must block the retry, so moving the
+      // linkAudio sweep above the retry can never make it compound a removal.
+      const script = await emitAddToTimelineBatch('seq', [{ projectItemId: 'pi-1', trackIndex: 0, time: 0 }]);
+      const retry = script.indexOf('audioRetryEligible && r.unlinkedAudioRemoved === 0');
+
+      expect(retry).toBeGreaterThan(-1);
+      expect(script.indexOf('r.unlinkedAudioRemoved = 0;')).toBeLessThan(retry);
     });
   });
 });

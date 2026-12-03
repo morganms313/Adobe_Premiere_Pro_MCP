@@ -1084,6 +1084,51 @@ describe('PremiereProTools', () => {
 
       expect(result.success).toBe(false);
     });
+
+    it('forwards a per-clip trackKind through add_to_timeline_batch', async () => {
+      // The batch path had the same extension-based misrouting per clip, so the
+      // override has to reach it per clip too — not once for the whole batch.
+      mockBridge.addToTimelineBatch = jest.fn().mockResolvedValue({
+        success: true,
+        status: 'success',
+        placed: 2,
+        failed: 0,
+        total: 2,
+        results: [
+          { index: 0, success: true, trackKind: 'audio', trackKindSource: 'explicit' },
+          { index: 1, success: true, trackKind: 'video', trackKindSource: 'metadata' },
+        ],
+      } as any);
+
+      const result = await tools.executeTool('add_to_timeline_batch', {
+        sequenceId: 'seq-123',
+        clips: [
+          { projectItemId: 'stem', trackIndex: 0, time: 0, trackKind: 'audio' },
+          { projectItemId: 'ov', trackIndex: 0, time: 0 },
+        ],
+      });
+
+      expect(mockBridge.addToTimelineBatch).toHaveBeenCalledWith('seq-123', [
+        { projectItemId: 'stem', trackIndex: 0, time: 0, trackKind: 'audio' },
+        { projectItemId: 'ov', trackIndex: 0, time: 0 },
+      ]);
+      expect(result.success).toBe(true);
+      expect(result.results[0].trackKindSource).toBe('explicit');
+      expect(result.results[1].trackKindSource).toBe('metadata');
+    });
+
+    it('rejects a per-clip trackKind that is neither video nor audio', async () => {
+      mockBridge.addToTimelineBatch = jest.fn();
+
+      const result = await tools.executeTool('add_to_timeline_batch', {
+        sequenceId: 'seq-123',
+        clips: [{ projectItemId: 'stem', trackIndex: 0, time: 0, trackKind: 'stereo' }],
+      });
+
+      expect(result.success).toBe(false);
+      // Rejected before Premiere is touched, not half-placed and then reported.
+      expect(mockBridge.addToTimelineBatch).not.toHaveBeenCalled();
+    });
   });
 
   describe('detect_silence', () => {

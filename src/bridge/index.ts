@@ -2008,10 +2008,12 @@ export class PremiereProBridge implements PremiereProTransport {
   // Batch variant of addToTimeline: place many clips in ONE ExtendScript round-trip.
   // The per-call file/WS round-trip (~seconds each, 60s timeout) is the real bottleneck when
   // placing a whole edit; looping inside one script collapses N round-trips into 1. Mirrors the
-  // single-clip logic: audio-only routing by extension, Source-monitor in/out marking (mediaType
-  // 4 with per-stream + no-arg fallbacks), overwriteClip. Returns a per-clip result array so a
-  // single bad clip never sinks the batch.
-  async addToTimelineBatch(sequenceId: string, clips: Array<{ projectItemId: string; trackIndex: number; time: number; linkAudio?: boolean; sourceInPoint?: number; sourceOutPoint?: number }>): Promise<any> {
+  // single-clip logic: audio-only routing from the item's own Premiere metadata (per-clip
+  // trackKind overrides it outright), Source-monitor in/out marking (mediaType 4 with
+  // per-stream + no-arg fallbacks), overwriteClip, and the one-shot audio retry. Returns a
+  // per-clip result array so a single bad clip never sinks the batch, each row carrying the
+  // trackKind used and the trackKindSource that decided it.
+  async addToTimelineBatch(sequenceId: string, clips: Array<{ projectItemId: string; trackIndex: number; time: number; linkAudio?: boolean; sourceInPoint?: number; sourceOutPoint?: number; trackKind?: 'video' | 'audio' }>): Promise<any> {
     const specs = clips.map(c => ({
       projectItemId: c.projectItemId,
       trackIndex: c.trackIndex,
@@ -2020,6 +2022,9 @@ export class PremiereProBridge implements PremiereProTransport {
       linkAudio: c.linkAudio === undefined ? true : c.linkAudio,
       sourceInPoint: c.sourceInPoint === undefined ? null : c.sourceInPoint,
       sourceOutPoint: c.sourceOutPoint === undefined ? null : c.sourceOutPoint,
+      // Per-clip, and obeyed with no inference at all. Anything else is an
+      // inference, and each result row says which one it got.
+      trackKind: c.trackKind === 'audio' || c.trackKind === 'video' ? c.trackKind : null,
     }));
     const script = `
       try {
@@ -2029,6 +2034,22 @@ export class PremiereProBridge implements PremiereProTransport {
         }
         var specs = ${JSON.stringify(specs)};
         var results = [];
+        // Place, then confirm by identity on the track placed onto. A function
+        // expression, not a declaration: the generated script is parsed as ES3,
+        // where a declaration in statement position is not valid. Defined once
+        // outside the loop and taking its item and time as arguments, so it
+        // captures no per-clip state.
+        var placeOn = function (targetTrack, item, atTime) {
+          targetTrack.overwriteClip(item, atTime);
+          for (var i = 0; i < targetTrack.clips.numItems; i++) {
+            var candidate = targetTrack.clips[i];
+            if (candidate && candidate.projectItem && candidate.projectItem.nodeId === item.nodeId && Math.abs(candidate.start.seconds - atTime) < 0.1) {
+              return candidate;
+            }
+          }
+          // No fallback to targetTrack.clips[numItems - 1]; see the single-clip path.
+          return null;
+        };
         for (var c = 0; c < specs.length; c++) {
           var spec = specs[c];
           var r = { index: c, time: spec.time, success: false };
@@ -2036,10 +2057,36 @@ export class PremiereProBridge implements PremiereProTransport {
             var projectItem = __findProjectItem(spec.projectItemId);
             if (!projectItem) { r.error = "Project item not found"; results.push(r); continue; }
 
-            var mediaPath = projectItem.getMediaPath ? projectItem.getMediaPath() : "";
-            var isAudioOnly = /\\.(mp3|wav|aif|aiff|m4a|aac|flac|ogg|wma)$/i.test(mediaPath);
+            // Audio-only routing, same as the single-clip path. An explicit per-clip
+            // trackKind wins outright; otherwise ask Premiere via __audioOnlyRouting,
+            // which reads the item's own metadata and falls back to the file extension
+            // only when that read comes back empty. Routing by extension alone sent
+            // audio-only QuickTime .mov dub stems to a video track, where overwriteClip
+            // silently places nothing and the row reported an unconfirmed placement.
+            var requestedKind = (spec.trackKind === "audio" || spec.trackKind === "video") ? spec.trackKind : null;
+            var isAudioOnly;
+            var trackKindSource;
+            if (requestedKind !== null) {
+              isAudioOnly = requestedKind === "audio";
+              trackKindSource = "explicit";
+            } else {
+              var routing = __audioOnlyRouting(projectItem);
+              isAudioOnly = routing.audioOnly;
+              trackKindSource = routing.source;
+            }
+            var inferredTrackKind = isAudioOnly ? "audio" : "video";
+            r.trackKind = inferredTrackKind;
+            r.trackKindSource = trackKindSource;
+            r.inferredTrackKind = inferredTrackKind;
+            r.retriedOnAudioTrack = false;
+            // Set before placement so the audio-retry guard below reads a real value:
+            // a sweep that has already removed audio must never be compounded by a
+            // retry. (It is necessarily 0 there today, because the sweep is further
+            // down. The check is what keeps that true if anything ever moves above it.)
+            r.unlinkedAudioRemoved = 0;
+
             var track = isAudioOnly ? sequence.audioTracks[spec.trackIndex] : sequence.videoTracks[spec.trackIndex];
-            if (!track) { r.error = "Track not found at index " + spec.trackIndex; results.push(r); continue; }
+            if (!track) { r.error = (isAudioOnly ? "Audio" : "Video") + " track not found at index " + spec.trackIndex; results.push(r); continue; }
 
             if (spec.sourceInPoint !== null && spec.sourceOutPoint !== null) {
               try {
@@ -2060,22 +2107,44 @@ export class PremiereProBridge implements PremiereProTransport {
               }
             }
 
-            track.overwriteClip(projectItem, spec.time);
+            var placedClip = placeOn(track, projectItem, spec.time);
 
-            var placedClip = null;
-            for (var i = 0; i < track.clips.numItems; i++) {
-              var candidate = track.clips[i];
-              if (candidate && candidate.projectItem && candidate.projectItem.nodeId === projectItem.nodeId && Math.abs(candidate.start.seconds - spec.time) < 0.1) {
-                placedClip = candidate;
-                break;
+            // Empirical safety net, gated exactly as in the single-clip path: only an
+            // INFERRED video placement, decided by the extension fallback, that landed
+            // nothing and removed no audio. That is the signature of audio-only media
+            // sent to a video track. An explicit trackKind is the caller's instruction,
+            // and a "metadata" video decision means Premiere itself reported VideoInfo
+            // for the item, so moving it would second-guess a measurement rather than
+            // recover from a guess — and an AV item placed on an audio track also lays
+            // its video on V1, which is destructive. A clip that DID land is never
+            // touched again, so existing video cannot be clobbered by a second placement.
+            var audioRetryEligible = (inferredTrackKind === "video" && trackKindSource === "extension");
+            var audioRetryTrackMissing = false;
+            if (!placedClip && audioRetryEligible && r.unlinkedAudioRemoved === 0) {
+              var audioRetryTrack = sequence.audioTracks[spec.trackIndex];
+              if (!audioRetryTrack) {
+                audioRetryTrackMissing = true;
+              } else {
+                var retryClip = placeOn(audioRetryTrack, projectItem, spec.time);
+                if (retryClip) {
+                  placedClip = retryClip;
+                  track = audioRetryTrack;
+                  isAudioOnly = true;
+                  trackKindSource = "audio-retry";
+                  r.trackKind = "audio";
+                  r.trackKindSource = "audio-retry";
+                  r.retriedOnAudioTrack = true;
+                }
               }
             }
+
             // Same reasoning as the single-call path: never fall back to the last clip on
             // the track. An unconfirmed placement here fed both this result row and the
             // linkAudio=false sweep below, so one no-op could report a pre-existing clip
             // as placed and delete an unrelated audio clip alongside it.
             if (!placedClip) {
-              r.error = "Placement could not be confirmed: no clip from this project item appears at " + spec.time + "s on the target track. No linked audio was removed.";
+              r.error = "Placement could not be confirmed: no clip from this project item appears at " + spec.time + "s on the target track. No linked audio was removed." + (audioRetryEligible ? (audioRetryTrackMissing ? " A retry on audioTracks[" + spec.trackIndex + "] was not possible." : " A retry on audioTracks[" + spec.trackIndex + "] placed nothing either.") : "");
+              r.audioRetryAttempted = (audioRetryEligible && !audioRetryTrackMissing);
               results.push(r);
               continue;
             }
@@ -2093,7 +2162,6 @@ export class PremiereProBridge implements PremiereProTransport {
             // existing audio. When linkAudio is false, remove that counterpart at the same
             // start time. The video on the target track is untouched.
             r.linkAudio = spec.linkAudio;
-            r.unlinkedAudioRemoved = 0;
             if (!isAudioOnly && spec.linkAudio === false) {
               var videoStart = placedClip.start.seconds;
               var tolerance = 0.1;
