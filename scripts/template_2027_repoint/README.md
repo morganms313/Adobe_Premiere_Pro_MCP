@@ -15,3 +15,8 @@ offline, without opening Premiere. First run 2026-12-17.
    (FilePath, ActualMediaFilePath, RelativePath, Title) and renames matching `<Name>`s.
    Back the project up first; Premiere must not have it open. Then run
    `relink-lucid.py --dry-run` and `prproj_version.py` on it.
+
+`retarget.py SRC DST OLD_MGT_DIR NEW_MGT_DIR` — write template copy SRC to path DST, moving
+its `Motion Graphics Template Media` paths, `project.settings.lastknown*` and every
+`<RelativePath>` to DST's folder. Used 2026-12-17 to restore the main MM template from the
+Tools copy after it had reverted to its July content.
